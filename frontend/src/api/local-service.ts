@@ -2,6 +2,13 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult } from '@/data/types'
 import { domainFor } from '@/domain'
+import {
+  evaluatePageTtfb,
+  pagePathOfUrl,
+  readMeasuredTtfb,
+  DEFAULT_TTFB_THRESHOLD,
+  type PageTtfbAcceptance,
+} from '@/domain/ttfb'
 
 // 会写进数据的「往回走」动作：命中就把这条记录标成异常态，看板上能一眼看出来。
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -364,7 +371,10 @@ export interface PageLoadAggregation {
   dnsCount: number
   tcpCount: number
   sslCount: number
-  ttfbAvg: number
+  // TTFB 均值：有真实样本（含真实 0ms）才给数字；完全没有样本时为 null，页面显示「未测」而不是 0ms。
+  ttfbAvg: number | null
+  ttfbSampleCount: number
+  ttfbVerdict: '达标' | '未达标' | '待核'
   fcpAvg: number
   lcpAvg: number
   ttiAvg: number
@@ -394,9 +404,13 @@ export function aggregateByPagePath(): PageLoadAggregation[] {
     getOrCreate(path).timelineCount++
   }
   for (const row of data.ttfb ?? []) {
-    const path = String(row['请求URL'] ?? '').split('/').slice(0, 3).join('/') || '未知'
+    // 归一到业务页面路径，与加载序列的「页面路径」对齐（/report、/unmeasured 各自归桶）。
+    const path = pagePathOfUrl(row['请求URL'])
     const bucket = getOrCreate(path)
-    bucket.ttfbSum += Number(row['TTFB毫秒']) || 0
+    // 只认真实测量值：真实 0 累加 0 且计数 +1；未测记录（空值）完全不进样本集合。
+    const measured = readMeasuredTtfb(row['TTFB毫秒'])
+    if (measured === null) continue
+    bucket.ttfbSum += measured
     bucket.ttfbCount++
   }
   for (const row of data.fcp ?? []) {
@@ -418,19 +432,112 @@ export function aggregateByPagePath(): PageLoadAggregation[] {
     bucket.ttiCount++
   }
 
+  // 页面级首字节验收结论：真实测为 0 的样本照常参与判定，零样本页面保持待核。
+  const acceptanceByPage = new Map<string, PageTtfbAcceptance>(
+    evaluatePageTtfb(data.ttfb ?? [], DEFAULT_TTFB_THRESHOLD).map((item) => [item.pagePath, item]),
+  )
+
   return Array.from(map.entries())
-    .map(([path, d]) => ({
-      pagePath: path,
-      timelineCount: d.timelineCount,
-      dnsCount: d.dnsCount,
-      tcpCount: d.tcpCount,
-      sslCount: d.sslCount,
-      ttfbAvg: d.ttfbCount > 0 ? Math.round(d.ttfbSum / d.ttfbCount) : 0,
-      fcpAvg: d.fcpCount > 0 ? Math.round(d.fcpSum / d.fcpCount) : 0,
-      lcpAvg: d.lcpCount > 0 ? Math.round(d.lcpSum / d.lcpCount) : 0,
-      ttiAvg: d.ttiCount > 0 ? Math.round(d.ttiSum / d.ttiCount) : 0,
-    }))
+    .map(([path, d]) => {
+      const acceptance = acceptanceByPage.get(path)
+      const measured = d.ttfbCount > 0
+      return {
+        pagePath: path,
+        timelineCount: d.timelineCount,
+        dnsCount: d.dnsCount,
+        tcpCount: d.tcpCount,
+        sslCount: d.sslCount,
+        ttfbAvg: measured ? Math.round(d.ttfbSum / d.ttfbCount) : null,
+        ttfbSampleCount: d.ttfbCount,
+        ttfbVerdict: acceptance ? acceptance.verdict : '待核',
+        fcpAvg: d.fcpCount > 0 ? Math.round(d.fcpSum / d.fcpCount) : 0,
+        lcpAvg: d.lcpCount > 0 ? Math.round(d.lcpSum / d.lcpCount) : 0,
+        ttiAvg: d.ttiCount > 0 ? Math.round(d.ttiSum / d.ttiCount) : 0,
+      }
+    })
     .sort((a, b) => b.timelineCount - a.timelineCount)
+}
+
+export interface PageTtfbEvidenceView {
+  recordNo: string
+  requestUrl: string
+  pagePath: string
+  ttfb: number
+  serviceResponse: string
+  batchLabel: string
+  owner: string
+  version: string
+  note: string
+}
+
+export interface PageTtfbAcceptanceView {
+  pagePath: string
+  sampleCount: number
+  measured: boolean
+  avgTtfb: number | null
+  verdict: '达标' | '未达标' | '待核'
+  reason: string
+  evidence: PageTtfbEvidenceView[]
+}
+
+/**
+ * 运营概览与发布复核共用的首字节验收口径。
+ * 证据全部取自当前本地数据层里真实测到的 TTFB 样本（真实 0ms 也在其中），
+ * 未测页面证据为空、结论为「待核」，不产生 0ms 假象。
+ */
+export function buildPageTtfbAcceptance(threshold: number = DEFAULT_TTFB_THRESHOLD): PageTtfbAcceptanceView[] {
+  const rows = listRows('ttfb')
+  const acceptance = evaluatePageTtfb(rows, threshold)
+  const evidenceByPage = new Map<string, PageTtfbEvidenceView[]>()
+  for (const sample of measuredSamplesView(rows)) {
+    const list = evidenceByPage.get(sample.pagePath) ?? []
+    list.push(sample)
+    evidenceByPage.set(sample.pagePath, list)
+  }
+  // 概览里出现过、但一条首字节样本都没有的页面也要列出，明确「未测·待核」。
+  const pagePaths = new Set<string>([
+    ...acceptance.map((item) => item.pagePath),
+    ...(allRows().timeline ?? []).map((row) => String(row['页面路径'] ?? '未知')),
+  ])
+  const verdictByPath = new Map(acceptance.map((item) => [item.pagePath, item]))
+  return Array.from(pagePaths)
+    .map((pagePath) => {
+      const hit = verdictByPath.get(pagePath)
+      const evidence = evidenceByPage.get(pagePath) ?? []
+      if (hit) {
+        return { ...hit, evidence }
+      }
+      return {
+        pagePath,
+        sampleCount: 0,
+        measured: false,
+        avgTtfb: null,
+        verdict: '待核' as const,
+        reason: '没有任何首字节样本，保持待核，不折算为0ms',
+        evidence: [],
+      }
+    })
+    .sort((a, b) => a.pagePath.localeCompare(b.pagePath))
+}
+
+function measuredSamplesView(rows: EntryRow[]): PageTtfbEvidenceView[] {
+  const out: PageTtfbEvidenceView[] = []
+  for (const row of rows) {
+    const ttfb = readMeasuredTtfb(row['TTFB毫秒'])
+    if (ttfb === null) continue
+    out.push({
+      recordNo: String(row['登记编号'] ?? ''),
+      requestUrl: String(row['请求URL'] ?? ''),
+      pagePath: pagePathOfUrl(row['请求URL']),
+      ttfb,
+      serviceResponse: String(row['服务响应'] ?? ''),
+      batchLabel: String(row['附注'] ?? '') || '现场首字节读数',
+      owner: String(row['负责人'] ?? ''),
+      version: String(row['生效版本'] ?? ''),
+      note: String(row['附注'] ?? ''),
+    })
+  }
+  return out
 }
 
 export function loadOverview(): OverviewResult {

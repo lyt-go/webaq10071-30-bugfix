@@ -39,20 +39,71 @@
         <tr>
           <th>页面路径</th>
           <th>加载序列</th>
+          <th>TTFB样本数</th>
           <th>TTFB均值</th>
+          <th>首字节验收</th>
           <th>FCP均值</th>
           <th>LCP均值</th>
           <th>TTI均值</th>
         </tr>
       </thead>
       <tbody>
-        <tr v-for="agg in pageAggregations" :key="agg.pagePath">
+        <tr v-for="agg in pageAggregations" :key="agg.pagePath" :data-testid="`agg-row-${agg.pagePath}`">
           <td>{{ agg.pagePath }}</td>
           <td>{{ agg.timelineCount }}</td>
-          <td>{{ agg.ttfbAvg }}ms</td>
+          <td :data-testid="`ttfb-sample-count-${agg.pagePath}`">{{ agg.ttfbSampleCount }}</td>
+          <td :data-testid="`ttfb-avg-${agg.pagePath}`">
+            <span v-if="agg.ttfbAvg === null" class="unmeasured-tag" :data-measured="false">未测（无样本）</span>
+            <span v-else :data-measured="true">{{ agg.ttfbAvg }}ms</span>
+          </td>
+          <td :data-testid="`ttfb-verdict-${agg.pagePath}`">
+            <span :class="verdictClass(agg.ttfbVerdict)">{{ agg.ttfbVerdict }}</span>
+          </td>
           <td>{{ agg.fcpAvg }}ms</td>
           <td>{{ agg.lcpAvg }}ms</td>
           <td>{{ agg.ttiAvg }}ms</td>
+        </tr>
+      </tbody>
+    </table>
+
+    <h3 style="margin-top:24px;">首字节验收证据（发布复核口径）</h3>
+    <p class="page-desc">
+      只统计真实测到的首字节样本：真实测为 0 毫秒按 0ms 入算并照常参与达标判定；完全缺样本的页面保持「待核」，不会显示成 0ms。
+    </p>
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>页面路径</th>
+          <th>有效样本</th>
+          <th>TTFB均值</th>
+          <th>验收结论</th>
+          <th>判定依据</th>
+          <th>证据明细</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr v-for="item in ttfbAcceptance" :key="item.pagePath" :data-testid="`accept-row-${item.pagePath}`">
+          <td>{{ item.pagePath }}</td>
+          <td :data-testid="`accept-sample-count-${item.pagePath}`">{{ item.sampleCount }}</td>
+          <td :data-testid="`accept-avg-${item.pagePath}`">
+            <span v-if="item.avgTtfb === null" class="unmeasured-tag">未测</span>
+            <span v-else>{{ item.avgTtfb }}ms</span>
+          </td>
+          <td :data-testid="`accept-verdict-${item.pagePath}`">
+            <span :class="verdictClass(item.verdict)">{{ item.verdict }}</span>
+          </td>
+          <td style="max-width:320px;">{{ item.reason }}</td>
+          <td style="max-width:360px;">
+            <ul v-if="item.evidence.length" class="evidence-list" :data-testid="`accept-evidence-${item.pagePath}`">
+              <li v-for="(ev, idx) in item.evidence" :key="idx">
+                {{ ev.requestUrl }} · {{ ev.ttfb }}ms · {{ ev.serviceResponse }} · {{ ev.batchLabel }} · {{ ev.recordNo }}
+              </li>
+            </ul>
+            <span v-else class="unmeasured-tag" :data-testid="`accept-no-evidence-${item.pagePath}`">无证据，待补测</span>
+          </td>
+        </tr>
+        <tr v-if="!ttfbAcceptance.length">
+          <td colspan="6" class="empty-state">暂无可核对的首字节页面</td>
         </tr>
       </tbody>
     </table>
@@ -63,12 +114,14 @@
 </template>
 
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { onMounted, ref } from 'vue'
 
 import {
   loadOverview,
   aggregateByPagePath,
+  buildPageTtfbAcceptance,
   type PageLoadAggregation,
+  type PageTtfbAcceptanceView,
   downloadAllJson,
   downloadCrossModuleCsv,
 } from '@/api/local-service'
@@ -77,6 +130,7 @@ import type { OverviewResult } from '@/data/types'
 const cards = ref<OverviewResult['cards']>([])
 const moduleRows = ref<OverviewResult['modules']>([])
 const pageAggregations = ref<PageLoadAggregation[]>([])
+const ttfbAcceptance = ref<PageTtfbAcceptanceView[]>([])
 
 function refresh() {
   const payload = loadOverview()
@@ -84,9 +138,17 @@ function refresh() {
   moduleRows.value = payload.modules
   try {
     pageAggregations.value = aggregateByPagePath()
+    ttfbAcceptance.value = buildPageTtfbAcceptance()
   } catch {
     pageAggregations.value = []
+    ttfbAcceptance.value = []
   }
+}
+
+function verdictClass(verdict: string): string {
+  if (verdict === '达标') return 'pass-tag'
+  if (verdict === '未达标') return 'fail-tag'
+  return 'warn-tag'
 }
 
 function healthClass(row: { pending: number; abnormal: number }): string {
